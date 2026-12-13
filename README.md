@@ -19,4 +19,4 @@ A small shell for packaging. It is the language of the `TINYBUILD` files and of 
 ### General info
 
 * License: BSD-3-Clause
-* Version: 1.0.0
+* Version: 1.1.0
