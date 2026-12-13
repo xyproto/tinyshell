@@ -1,0 +1,21 @@
+# Object files and cached files
+*.o
+*.a
+*.bak
+
+# Logs and temp files
+*.log
+*.tmp
+*.swp
+*.bak
+*.log
+.DS_Store
+
+# Orbiton include.txt file
+include.txt
+
+# Emacs
+\#*#
+
+# Rust
+target/
