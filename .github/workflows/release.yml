@@ -1,0 +1,36 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build a static binary for, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal
+          RUSTFLAGS='-C target-feature=+crt-static' cargo +stable build --release --locked --target x86_64-unknown-linux-gnu
+          cp target/x86_64-unknown-linux-gnu/release/tinyshell tinyshell-x86_64-linux
+          file tinyshell-x86_64-linux | grep -q static
+          PATH=$PWD/target/x86_64-unknown-linux-gnu/release:$PATH ./tinyshell-x86_64-linux test.tsh
+          sha256sum tinyshell-x86_64-linux > tinyshell-x86_64-linux.sha256
+      - name: Publish
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --title "tinyshell ${TAG#v}" --notes "tinyshell ${TAG#v}"
+          gh release upload "$TAG" tinyshell-x86_64-linux tinyshell-x86_64-linux.sha256 --clobber
