@@ -54,6 +54,17 @@ pub fn path_like(name: &str) -> bool {
     name == "PATH" || name.ends_with("PATH") || name.ends_with("_DIRS")
 }
 
+pub fn path_values(name: &str, vals: Vec<String>) -> Vec<String> {
+    if !path_like(name) {
+        return vals;
+    }
+    vals.iter().flat_map(|v| v.split(':')).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+pub fn readonly(name: &str) -> bool {
+    matches!(name, "status" | "here" | "script" | "failure")
+}
+
 pub fn dir_of(path: &str) -> String {
     let p = std::path::Path::new(path);
     let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
@@ -68,7 +79,7 @@ impl Shell {
             if !is_var_name(&k) {
                 continue;
             }
-            let vals = if path_like(&k) { v.split(':').filter(|s| !s.is_empty()).map(String::from).collect() } else { vec![v] };
+            let vals = path_values(&k, vec![v]);
             vars.insert(k, Var { vals, export: true });
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -78,7 +89,21 @@ impl Shell {
             vars.insert("PWD".into(), Var { vals: vec![cwd.to_string_lossy().into_owned()], export: true });
         }
         let here: Rc<str> = dir_of(file).into();
-        Shell { frames: vec![Frame { vars, file: file.into(), here }], funcs: HashMap::new(), status: 0, line: 0, fail_msg: None, last_cmd: String::new(), child: false, loops: 0, soft: false, stdin_redirected: false, trace: std::env::var_os("TINYSHELL_TRACE").is_some_and(|v| !v.is_empty()), failure: None, capturing: 0 }
+        Shell {
+            frames: vec![Frame { vars, file: file.into(), here }],
+            funcs: HashMap::new(),
+            status: 0,
+            line: 0,
+            fail_msg: None,
+            last_cmd: String::new(),
+            child: false,
+            loops: 0,
+            soft: false,
+            stdin_redirected: false,
+            trace: std::env::var_os("TINYSHELL_TRACE").is_some_and(|v| !v.is_empty()),
+            failure: None,
+            capturing: 0,
+        }
     }
 
     pub fn loc(&self) -> String {
@@ -120,6 +145,7 @@ impl Shell {
     }
 
     pub fn set(&mut self, name: &str, vals: Vec<String>, scope: Scope, export: Option<bool>) {
+        let vals = path_values(name, vals);
         let top = self.frames.len() - 1;
         let fi = match scope {
             Scope::Local => top,
@@ -373,10 +399,10 @@ impl Shell {
         self.funcs = funcs;
         (self.status, self.line, self.loops, self.soft, self.stdin_redirected, self.trace) = (status, line, loops, soft, stdin_redirected, trace);
         (self.fail_msg, self.last_cmd, self.failure) = (fail_msg, last_cmd, failure);
-        if let Some(c) = cwd {
-            if std::env::current_dir().ok().as_ref() != Some(&c) {
-                let _ = std::env::set_current_dir(&c);
-            }
+        if let Some(c) = cwd
+            && std::env::current_dir().ok().as_ref() != Some(&c)
+        {
+            let _ = std::env::set_current_dir(&c);
         }
         sys::set_umask(mask);
         let mut out = Vec::new();
@@ -537,6 +563,15 @@ impl Shell {
             }
             let (r, w) = pipe.unwrap();
             let pid = sys::spawn();
+            if pid < 0 {
+                for fd in [Some(r), Some(w), prev_r].into_iter().flatten() {
+                    sys::close_fd(fd);
+                }
+                for (pid, _) in pids {
+                    sys::wait_pid(pid);
+                }
+                return self.error("fork failed");
+            }
             if pid == 0 {
                 sys::close_fd(r);
                 if let Some(pr) = prev_r {
@@ -590,12 +625,13 @@ impl Shell {
             && words.first().and_then(env_prefix).is_none()
         {
             let argv = self.expand(words, true)?;
-            if let Some(name) = argv.first() {
-                if !self.funcs.contains_key(name.as_str()) && !crate::builtins::is_builtin(name) {
-                    self.apply_redirs_child(&e.redirs)?;
-                    let code = self.exec_external(&argv);
-                    sys::exit_now(code);
-                }
+            if let Some(name) = argv.first()
+                && !self.funcs.contains_key(name.as_str())
+                && !crate::builtins::is_builtin(name)
+            {
+                self.apply_redirs_child(&e.redirs)?;
+                let code = self.exec_external(&argv);
+                sys::exit_now(code);
             }
         }
         self.exec_elem(e)
@@ -614,20 +650,29 @@ impl Shell {
     }
 
     fn open_redirs(&self, targets: &[(i32, RKind, String)]) -> R<Vec<(i32, i32)>> {
-        let mut out = Vec::new();
+        let mut out: Vec<(i32, i32)> = Vec::new();
+        let close_all = |out: &[(i32, i32)]| {
+            for &(_, f) in out {
+                if f >= 0 {
+                    sys::close_fd(f);
+                }
+            }
+        };
         for (fd, kind, t) in targets {
             match kind {
                 RKind::Dup(src) => out.push((*fd, -(*src) - 1)),
                 RKind::Here => {
-                    let Some((r, w)) = sys::make_pipe() else { return self.error("pipe failed") };
-                    let pid = sys::spawn();
-                    if pid == 0 {
-                        sys::close_fd(r);
-                        sys::write_all(w, format!("{t}\n").as_bytes());
-                        sys::exit_now(0);
+                    let mem = sys::mem_file();
+                    if mem < 0 {
+                        close_all(&out);
+                        return self.error("cannot create a temporary file for the here document");
                     }
-                    sys::close_fd(w);
-                    out.push((*fd, r));
+                    if !sys::write_all(mem, t.as_bytes()) || !sys::write_all(mem, b"\n") || !sys::rewind(mem) {
+                        sys::close_fd(mem);
+                        close_all(&out);
+                        return self.error("cannot prepare the here document");
+                    }
+                    out.push((*fd, mem));
                 }
                 _ => {
                     let flags = match kind {
@@ -637,11 +682,7 @@ impl Shell {
                     };
                     let f = sys::open_file(t, flags);
                     if f < 0 {
-                        for (_, f) in &out {
-                            if *f >= 0 {
-                                sys::close_fd(*f);
-                            }
-                        }
+                        close_all(&out);
                         return self.error(&format!("cannot open {t}: {}", std::io::Error::last_os_error()));
                     }
                     if matches!(kind, RKind::Both | RKind::BothAppend) {
@@ -677,16 +718,17 @@ impl Shell {
             && words.first().and_then(env_prefix).is_none()
         {
             let argv = self.expand(words, true)?;
-            if let Some(name) = argv.first() {
-                if !self.funcs.contains_key(name.as_str()) && !crate::builtins::is_builtin(name) {
-                    let t = self.redir_targets(&e.redirs)?;
-                    let opened = self.open_redirs(&t)?;
-                    let st = self.spawn_external(&argv, &opened);
-                    if st != 0 {
-                        self.last_cmd = argv.join(" ");
-                    }
-                    return Ok(st);
+            if let Some(name) = argv.first()
+                && !self.funcs.contains_key(name.as_str())
+                && !crate::builtins::is_builtin(name)
+            {
+                let t = self.redir_targets(&e.redirs)?;
+                let opened = self.open_redirs(&t)?;
+                let st = self.spawn_external(&argv, &opened);
+                if st != 0 {
+                    self.last_cmd = argv.join(" ");
                 }
+                return Ok(st);
             }
             let t = self.redir_targets(&e.redirs)?;
             let opened = self.open_redirs(&t)?;
@@ -746,11 +788,15 @@ impl Shell {
                 let mut vals = Vec::new();
                 for w in &words[..n] {
                     let name = env_prefix(w).unwrap();
+                    if readonly(&name) {
+                        return self.error(&format!("${name} is read-only"));
+                    }
                     let mut w2 = w.clone();
                     if let Some(Part::Lit(t)) = w2.parts.first_mut() {
                         *t = t[name.len() + 1..].to_string();
                     }
                     let v = self.expand(std::slice::from_ref(&w2), false)?.join(" ");
+                    let v = path_values(&name, vec![v]);
                     vals.push((name, v));
                 }
                 let argv = self.expand(&words[n..], true)?;
@@ -758,7 +804,7 @@ impl Shell {
                     for i in 0..self.frames.len() {
                         if i == 0 || self.frames[i].vars.contains_key(&name) {
                             saved.push((i, name.clone(), self.frames[i].vars.get(&name).cloned()));
-                            self.frames[i].vars.insert(name.clone(), Var { vals: vec![v.clone()], export: true });
+                            self.frames[i].vars.insert(name.clone(), Var { vals: v.clone(), export: true });
                         }
                     }
                 }
@@ -779,7 +825,7 @@ impl Shell {
                 r
             }
             Stmt::Assign { scope, export, name, append, values } => {
-                if matches!(name.as_str(), "status" | "here") {
+                if readonly(name) {
                     return self.error(&format!("${name} is read-only"));
                 }
                 match values {
@@ -829,6 +875,9 @@ impl Shell {
                 r
             }
             Stmt::For { var, items, body } => {
+                if readonly(var) {
+                    return self.error(&format!("${var} is read-only"));
+                }
                 let vals = self.expand(items, false)?;
                 self.loops += 1;
                 let r = (|| {
@@ -887,6 +936,9 @@ impl Shell {
                     if !names.is_empty() && !names.contains(name) {
                         continue;
                     }
+                    if readonly(name) {
+                        return self.error(&format!("${name} is read-only"));
+                    }
                     let mut vals = self.expand(ws, false)?;
                     if *append {
                         let mut old = if self.defined(name) { self.values(name)? } else { vec![] };
@@ -904,10 +956,8 @@ impl Shell {
                             break;
                         }
                     }
-                    if !done {
-                        if let Some(o) = other {
-                            self.assignments(o, names)?;
-                        }
+                    if !done && let Some(o) = other {
+                        self.assignments(o, names)?;
                     }
                 }
                 Stmt::Match { subject, arms } => {
@@ -940,13 +990,14 @@ impl Shell {
 
     pub fn in_dir<T>(&mut self, dir: &str, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let old = std::env::current_dir().map_err(|e| Ctl::Error(format!("{}: {e}", self.loc())))?;
-        let oldpwd = self.get("PWD").cloned();
+        let oldpwd = self.frames[0].vars.get("PWD").cloned();
         self.chdir(dir)?;
         let r = f(self);
         let _ = std::env::set_current_dir(&old);
-        if let Some(v) = oldpwd {
-            self.set("PWD", v.vals, Scope::Global, Some(true));
-        }
+        match oldpwd {
+            Some(v) => self.frames[0].vars.insert("PWD".into(), v),
+            None => self.frames[0].vars.remove("PWD"),
+        };
         r
     }
 
@@ -1016,8 +1067,8 @@ impl Shell {
             return Some(name.to_string());
         }
         let path = self.get("PATH").map(|v| v.vals.clone()).unwrap_or_else(|| vec!["/usr/bin".into(), "/bin".into()]);
-        for d in path {
-            let p = format!("{}/{}", if d.is_empty() { "." } else { &d }, name);
+        for d in path_values("PATH", path) {
+            let p = format!("{d}/{name}");
             if let Ok(m) = std::fs::metadata(&p) {
                 use std::os::unix::fs::PermissionsExt;
                 if m.is_file() && m.permissions().mode() & 0o111 != 0 {
@@ -1077,7 +1128,10 @@ impl Shell {
         let upper = self.frames.split_off(1);
         let r = self.source_top(path, block, args);
         self.frames.extend(upper);
-        r
+        match r {
+            Err(Ctl::Return(n)) => Ok(n),
+            r => r,
+        }
     }
 
     fn source_top(&mut self, path: &str, block: Block, args: Option<Vec<String>>) -> R<i32> {

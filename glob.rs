@@ -63,15 +63,17 @@ fn class_match(p: &[char], mut i: usize, c: char) -> Option<(bool, usize)> {
     let mut first = true;
     while i < p.len() && (first || p[i] != ']') {
         first = false;
-        if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' {
-            if let Some(end) = (i + 2..p.len().saturating_sub(1)).find(|&j| p[j] == ':' && p[j + 1] == ']') {
-                let name: String = p[i + 2..end].iter().collect();
-                if posix_class(&name, c) {
-                    matched = true;
-                }
-                i = end + 2;
-                continue;
+        if p[i] == '['
+            && i + 1 < p.len()
+            && p[i + 1] == ':'
+            && let Some(end) = (i + 2..p.len().saturating_sub(1)).find(|&j| p[j] == ':' && p[j + 1] == ']')
+        {
+            let name: String = p[i + 2..end].iter().collect();
+            if posix_class(&name, c) {
+                matched = true;
             }
+            i = end + 2;
+            continue;
         }
         let mut lo = p[i];
         if lo == '\\' && i + 1 < p.len() {

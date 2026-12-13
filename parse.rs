@@ -121,9 +121,7 @@ fn is_name_char(c: char) -> bool {
 }
 
 pub fn is_func_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '+' | '@'))
+    !s.is_empty() && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '+' | '@'))
 }
 
 pub fn env_prefix(w: &Word) -> Option<String> {
@@ -503,7 +501,8 @@ impl Parser {
                         let start = self.i;
                         let w = self.parse_word()?;
                         if quoted_wildcard(&self.s[start..self.i]) {
-                            return self.err("a quoted * or ? in a match pattern matches only itself; leave out the quotes (escape spaces with \\), or write \\* and \\? for the characters themselves");
+                            return self
+                                .err("a quoted * or ? in a match pattern matches only itself; leave out the quotes (escape spaces with \\), or write \\* and \\? for the characters themselves");
                         }
                         pats.push(w);
                     }
@@ -706,7 +705,7 @@ impl Parser {
     fn word_end(&self) -> bool {
         match self.peek() {
             None => true,
-            Some(c) => matches!(c, ' ' | '\t' | '\n' | ';' | '|') || (c == ')' && self.depth > 0) || (c == '&' && matches!(self.peek_at(1), Some('&') | Some('>'))),
+            Some(c) => matches!(c, ' ' | '\t' | '\n' | ';' | '|' | '<' | '>') || (c == ')' && self.depth > 0) || (c == '&' && matches!(self.peek_at(1), Some('&') | Some('>'))),
         }
     }
 

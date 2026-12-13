@@ -77,11 +77,7 @@ pub fn wait_pid(pid: i32) -> i32 {
             return 127;
         }
     }
-    if status & 0x7f == 0 {
-        (status >> 8) & 0xff
-    } else {
-        128 + (status & 0x7f)
-    }
+    if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) }
 }
 
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {

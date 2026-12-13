@@ -36,10 +36,13 @@ fn literal(w: &Word, here: &str) -> Option<String> {
 }
 
 fn plain_args(words: &[Word]) -> Vec<String> {
-    words.iter().filter_map(|w| match w.parts.as_slice() {
-        [Part::Lit(s)] | [Part::Quoted(s)] => Some(s.clone()),
-        _ => None,
-    }).collect()
+    words
+        .iter()
+        .filter_map(|w| match w.parts.as_slice() {
+            [Part::Lit(s)] | [Part::Quoted(s)] => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Walker<'_> {

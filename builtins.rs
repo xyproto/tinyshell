@@ -1,11 +1,12 @@
 use crate::glob;
 use crate::parse::Scope;
-use crate::rx::{Regex, expand_replacement};
+use crate::rx::{Caps, Regex, expand_replacement};
 use crate::shell::{Ctl, R, Shell};
 use crate::sys;
 
 const BUILTINS: &[&str] = &[
-    "echo", "true", "false", "cd", "in", "flags", "pwd", "exit", "return", "break", "continue", "source", "count", "contains", "string", "math", "read", "test", "[", "defined", "default", "variables", "unset", "exec", "command", "set", "assignments", "functions", "glob", "umask", "trace",
+    "echo", "true", "false", "cd", "in", "flags", "pwd", "exit", "return", "break", "continue", "source", "count", "contains", "string", "math", "read", "test", "[", "defined", "default",
+    "variables", "unset", "exec", "command", "set", "assignments", "functions", "glob", "umask", "trace",
 ];
 
 pub fn is_builtin(name: &str) -> bool {
@@ -68,6 +69,11 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
             }
             if let Some(n) = names.iter().find(|n| !crate::parse::is_var_name(n)) {
                 return err(sh, &format!("flags: {n} is not a variable name"));
+            }
+            if verb != "args"
+                && let Some(n) = names.iter().find(|n| crate::shell::readonly(n))
+            {
+                return sh.error(&format!("${n} is read-only"));
             }
             let split = |vs: &[String]| -> Vec<String> { vs.iter().flat_map(|x| x.split_whitespace().map(String::from)).collect() };
             let wanted = split(vals);
@@ -155,6 +161,9 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
             if !crate::parse::is_var_name(name) {
                 return err(sh, &format!("default: {name} is not a variable name"));
             }
+            if crate::shell::readonly(name) {
+                return sh.error(&format!("${name} is read-only"));
+            }
             if !sh.defined(name) {
                 sh.set(name, args[1..].to_vec(), crate::parse::Scope::Auto, None);
             }
@@ -171,7 +180,7 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
                 }
                 match n.strip_suffix(']').and_then(|x| x.split_once('[')) {
                     Some((name, idx)) => match idx.parse::<usize>() {
-                        Ok(i) => sh.defined(name) && sh.values(name).map(|v| v.len() >= i).unwrap_or(false),
+                        Ok(i) => i >= 1 && sh.defined(name) && sh.values(name).is_ok_and(|v| v.len() >= i),
                         Err(_) => false,
                     },
                     None => sh.defined(n),
@@ -193,8 +202,11 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
                 rest = &rest[1..];
             }
             let Some(name) = rest.first() else { return err(sh, "set needs a variable name") };
-            if !crate::parse::is_var_name(name) || matches!(name.as_str(), "status" | "here") {
+            if !crate::parse::is_var_name(name) {
                 return sh.error(&format!("set: {name} is not a usable variable name"));
+            }
+            if crate::shell::readonly(name) {
+                return sh.error(&format!("${name} is read-only"));
             }
             sh.set(name, rest[1..].to_vec(), scope, export);
             Ok(0)
@@ -232,26 +244,19 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
             print_lines(&v);
             Ok(if v.is_empty() { 1 } else { 0 })
         }
-        "umask" => {
-            unsafe extern "C" {
-                fn umask(m: u32) -> u32;
+        "umask" => match args.first() {
+            None => {
+                out(&format!("{:04o}\n", sys::get_umask()));
+                Ok(0)
             }
-            match args.first() {
-                None => {
-                    let m = unsafe { umask(0o22) };
-                    unsafe { umask(m) };
-                    out(&format!("{m:04o}\n"));
+            Some(a) => match u32::from_str_radix(a, 8) {
+                Ok(m) if m <= 0o777 => {
+                    sys::set_umask(m);
                     Ok(0)
                 }
-                Some(a) => match u32::from_str_radix(a, 8) {
-                    Ok(m) if m <= 0o777 => {
-                        unsafe { umask(m) };
-                        Ok(0)
-                    }
-                    _ => err(sh, &format!("umask: {a} is not an octal mode")),
-                },
-            }
-        }
+                _ => err(sh, &format!("umask: {a} is not an octal mode")),
+            },
+        },
         "trace" => {
             sh.trace = args.first().map(String::as_str) != Some("off");
             Ok(0)
@@ -262,6 +267,9 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
                 if funcs {
                     sh.funcs.remove(n.as_str());
                 } else {
+                    if crate::shell::readonly(n) {
+                        return sh.error(&format!("${n} is read-only"));
+                    }
                     sh.unset(n);
                 }
             }
@@ -288,7 +296,7 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> R<i32> {
             if args.first().map(String::as_str) == Some("-v") {
                 let mut st = 1;
                 for a in &args[1..] {
-                    if is_builtin(a) {
+                    if is_builtin(a) || sh.funcs.contains_key(a.as_str()) {
                         out(&format!("{a}\n"));
                         st = 0;
                     } else if let Some(p) = sh.find_command(a) {
@@ -340,6 +348,9 @@ fn read(sh: &mut Shell, args: &[String]) -> R<i32> {
     let (list, names) = if args.first().map(String::as_str) == Some("-a") { (true, &args[1..]) } else { (false, args) };
     if names.is_empty() {
         return err(sh, "read needs a variable name");
+    }
+    if let Some(n) = names.iter().find(|n| crate::shell::readonly(n)) {
+        return sh.error(&format!("${n} is read-only"));
     }
     let Some(line) = read_line_fd0() else {
         for n in names {
@@ -560,7 +571,15 @@ fn parse_opts(sub: &str, args: &[String], with_val: &str) -> Result<(Opts, Vec<S
                 None => (name, None),
             };
             let Some(c) = long_name(name) else { return Err(format!("string {sub}: unknown option --{name}")) };
-            let c = if sub == "split" && c == 'F' { 'f' } else if sub == "trim" && c == 'L' { 'l' } else if sub == "repeat" && c == 'N' { 'n' } else { c };
+            let c = if sub == "split" && c == 'F' {
+                'f'
+            } else if sub == "trim" && c == 'L' {
+                'l'
+            } else if sub == "repeat" && c == 'N' {
+                'n'
+            } else {
+                c
+            };
             if with_val.contains(c) {
                 let v = match val {
                     Some(v) => v,
@@ -628,17 +647,18 @@ fn regex(sh: &Shell, pat: &str, icase: bool) -> R<Regex> {
     Regex::new(pat, icase).map_err(|e| Ctl::Error(format!("{}: {e}", sh.loc())))
 }
 
-fn parse_fields(spec: &str) -> Result<Vec<usize>, String> {
-    let mut v = Vec::new();
-    for p in spec.split(',') {
-        if let Some((a, b)) = p.split_once('-') {
-            let (a, b): (usize, usize) = (a.parse().map_err(|_| "bad field")?, b.parse().map_err(|_| "bad field")?);
-            v.extend(a..=b);
-        } else {
-            v.push(p.parse().map_err(|_| "bad field")?);
-        }
-    }
-    Ok(v)
+fn find(sh: &Shell, re: &Regex, t: &[char], pos: usize) -> R<Option<Caps>> {
+    re.find_at(t, pos).map_err(|e| Ctl::Error(format!("{}: {e}", sh.loc())))
+}
+
+fn parse_fields(spec: &str) -> Result<Vec<(usize, usize)>, String> {
+    let num = |s: &str| s.parse::<usize>().map_err(|_| "bad field".to_string());
+    spec.split(',')
+        .map(|p| match p.split_once('-') {
+            Some((a, b)) => Ok((num(a)?, num(b)?)),
+            None => num(p).map(|n| (n, n)),
+        })
+        .collect()
 }
 
 fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
@@ -681,7 +701,7 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
                         let mut pos = 0;
                         let mut n = 0;
                         while pos <= t.len() {
-                            let Some(caps) = re.find_at(&t, pos) else { break };
+                            let Some(caps) = find(sh, re, &t, pos)? else { break };
                             let (ms, me) = caps[0].unwrap();
                             outs.extend(&t[pos..ms]);
                             outs.push_str(&expand_replacement(rep, &t, &caps));
@@ -759,7 +779,7 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
                     let mut pos = 0;
                     let mut found = false;
                     while pos <= t.len() {
-                        let Some(caps) = re.find_at(&t, pos) else { break };
+                        let Some(caps) = find(sh, &re, &t, pos)? else { break };
                         found = true;
                         if !inv {
                             for (gi, c) in caps.iter().enumerate() {
@@ -786,8 +806,7 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
                 }
             } else {
                 let icase = o.has('i');
-                let (p, entire) = if icase { (pat.to_lowercase(), true) } else { (pat.clone(), true) };
-                let _ = entire;
+                let p = if icase { pat.to_lowercase() } else { pat.clone() };
                 for s in input(sh, rest.clone(), 1) {
                     let t = if icase { s.to_lowercase() } else { s.clone() };
                     let m = glob::matches(&fish_glob(&p), &t);
@@ -832,8 +851,8 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
                 }
                 match &fields {
                     Some(f) => {
-                        for &i in f {
-                            if i >= 1 && i <= parts.len() {
+                        for &(a, b) in f {
+                            for i in a.max(1)..=b.min(parts.len()) {
                                 res.push(parts[i - 1].clone());
                             }
                         }
