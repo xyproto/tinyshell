@@ -104,7 +104,7 @@ fn class_match(p: &[char], mut i: usize, c: char) -> Option<(bool, usize)> {
     Some((matched != negate, i + 1))
 }
 
-pub fn posix_class(name: &str, c: char) -> bool {
+fn posix_class(name: &str, c: char) -> bool {
     match name {
         "alpha" => c.is_ascii_alphabetic(),
         "digit" => c.is_ascii_digit(),

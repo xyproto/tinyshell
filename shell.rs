@@ -1087,7 +1087,7 @@ impl Shell {
         let env = self.env();
         let err = sys::exec(&path, argv, &env);
         eprintln!("tinyshell: {}: {}: {}", self.loc(), argv[0], std::io::Error::from_raw_os_error(err));
-        if err == 2 { 127 } else { 126 }
+        if err == libc::ENOENT { 127 } else { 126 }
     }
 
     pub fn spawn_external(&mut self, argv: &[String], opened: &[(i32, i32)]) -> i32 {

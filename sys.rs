@@ -1,89 +1,69 @@
+use libc::{c_char, c_int, c_void};
 use std::ffi::CString;
-use std::os::raw::{c_char, c_int, c_void};
 
-unsafe extern "C" {
-    fn fork() -> c_int;
-    fn execve(path: *const c_char, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
-    fn pipe(fds: *mut c_int) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
-    fn dup2(old: c_int, new: c_int) -> c_int;
-    fn close(fd: c_int) -> c_int;
-    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
-    fn _exit(code: c_int) -> !;
-    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
-    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
-    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    fn signal(sig: c_int, handler: usize) -> usize;
-    fn memfd_create(name: *const c_char, flags: u32) -> c_int;
-    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
-    fn umask(mask: u32) -> u32;
+pub use libc::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
+
+fn errno() -> c_int {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
-
-pub const O_RDONLY: c_int = 0;
-pub const O_WRONLY: c_int = 1;
-pub const O_CREAT: c_int = 0o100;
-pub const O_TRUNC: c_int = 0o1000;
-pub const O_APPEND: c_int = 0o2000;
-const SIGPIPE: c_int = 13;
-const SIG_DFL: usize = 0;
 
 pub fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap()
 }
 
 pub fn spawn() -> i32 {
-    unsafe { fork() }
+    unsafe { libc::fork() }
 }
 
 pub fn exit_now(code: i32) -> ! {
-    unsafe { _exit(code) }
+    unsafe { libc::_exit(code) }
 }
 
 pub fn make_pipe() -> Option<(i32, i32)> {
     let mut fds = [0 as c_int; 2];
-    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return None;
     }
     Some((fds[0], fds[1]))
 }
 
 pub fn dup_fd(fd: i32) -> i32 {
-    unsafe { fcntl(fd, 1030, 10) }
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 10) }
 }
 
 pub fn dup_to(old: i32, new: i32) -> bool {
-    unsafe { dup2(old, new) >= 0 }
+    unsafe { libc::dup2(old, new) >= 0 }
 }
 
 pub fn close_fd(fd: i32) {
     unsafe {
-        close(fd);
+        libc::close(fd);
     }
 }
 
 pub fn open_file(path: &str, flags: i32) -> i32 {
     let p = cstr(path);
-    unsafe { open(p.as_ptr(), flags | 0o2000000, 0o666 as c_int) }
+    unsafe { libc::open(p.as_ptr(), flags | libc::O_CLOEXEC, 0o666 as libc::c_uint) }
 }
 
 pub fn wait_pid(pid: i32) -> i32 {
     let mut status: c_int = 0;
     loop {
-        let r = unsafe { waitpid(pid, &mut status, 0) };
+        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
         if r == pid {
             break;
         }
-        if r < 0 && std::io::Error::last_os_error().raw_os_error() != Some(4) {
+        if r < 0 && errno() != libc::EINTR {
             return 127;
         }
     }
-    if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) }
+    if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 128 + libc::WTERMSIG(status) }
 }
 
 pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
     loop {
-        let n = unsafe { read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(4) {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n < 0 && errno() == libc::EINTR {
             continue;
         }
         return n;
@@ -92,9 +72,9 @@ pub fn read_fd(fd: i32, buf: &mut [u8]) -> isize {
 
 pub fn write_all(fd: i32, mut data: &[u8]) -> bool {
     while !data.is_empty() {
-        let n = unsafe { write(fd, data.as_ptr() as *const c_void, data.len()) };
+        let n = unsafe { libc::write(fd, data.as_ptr() as *const c_void, data.len()) };
         if n < 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(4) {
+            if errno() == libc::EINTR {
                 continue;
             }
             return false;
@@ -105,30 +85,30 @@ pub fn write_all(fd: i32, mut data: &[u8]) -> bool {
 }
 
 pub fn mem_file() -> i32 {
-    unsafe { memfd_create(c"tinyshell".as_ptr(), 1) }
+    unsafe { libc::memfd_create(c"tinyshell".as_ptr(), libc::MFD_CLOEXEC) }
 }
 
 pub fn rewind(fd: i32) -> bool {
-    unsafe { lseek(fd, 0, 0) == 0 }
+    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) == 0 }
 }
 
-pub fn get_umask() -> u32 {
+pub fn get_umask() -> libc::mode_t {
     unsafe {
-        let m = umask(0o22);
-        umask(m);
+        let m = libc::umask(0o22);
+        libc::umask(m);
         m
     }
 }
 
-pub fn set_umask(m: u32) {
+pub fn set_umask(m: libc::mode_t) {
     unsafe {
-        umask(m);
+        libc::umask(m);
     }
 }
 
 pub fn default_sigpipe() {
     unsafe {
-        signal(SIGPIPE, SIG_DFL);
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
 }
 
@@ -140,6 +120,6 @@ pub fn exec(path: &str, argv: &[String], env: &[String]) -> i32 {
     argv_p.push(std::ptr::null());
     let mut env_p: Vec<*const c_char> = env_c.iter().map(|c| c.as_ptr()).collect();
     env_p.push(std::ptr::null());
-    unsafe { execve(path_c.as_ptr(), argv_p.as_ptr(), env_p.as_ptr()) };
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    unsafe { libc::execve(path_c.as_ptr(), argv_p.as_ptr(), env_p.as_ptr()) };
+    errno()
 }

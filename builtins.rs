@@ -1,8 +1,9 @@
 use crate::glob;
 use crate::parse::Scope;
-use crate::rx::{Caps, Regex, expand_replacement};
+use crate::rx::expand_replacement;
 use crate::shell::{Ctl, R, Shell};
 use crate::sys;
+use regex::Regex;
 
 const BUILTINS: &[&str] = &[
     "echo", "true", "false", "cd", "in", "flags", "pwd", "exit", "return", "break", "continue", "source", "count", "contains", "string", "math", "read", "test", "[", "defined", "default",
@@ -387,20 +388,15 @@ fn file_test(op: &str, path: &str) -> bool {
     }
     let Ok(m) = std::fs::metadata(path) else { return false };
     let c = std::ffi::CString::new(path).unwrap_or_default();
-    let access = |mode: i32| -> bool {
-        unsafe extern "C" {
-            fn access(p: *const std::os::raw::c_char, m: i32) -> i32;
-        }
-        unsafe { access(c.as_ptr(), mode) == 0 }
-    };
+    let access = |mode: libc::c_int| -> bool { unsafe { libc::access(c.as_ptr(), mode) == 0 } };
     match op {
         "-e" => true,
         "-f" => m.is_file(),
         "-d" => m.is_dir(),
         "-s" => m.len() > 0,
-        "-r" => access(4),
-        "-w" => access(2),
-        "-x" => access(1),
+        "-r" => access(libc::R_OK),
+        "-w" => access(libc::W_OK),
+        "-x" => access(libc::X_OK),
         "-b" => m.file_type().is_block_device(),
         "-c" => m.file_type().is_char_device(),
         "-p" => m.file_type().is_fifo(),
@@ -408,16 +404,9 @@ fn file_test(op: &str, path: &str) -> bool {
         "-u" => m.permissions().mode() & 0o4000 != 0,
         "-g" => m.permissions().mode() & 0o2000 != 0,
         "-k" => m.permissions().mode() & 0o1000 != 0,
-        "-O" => m.uid() == unsafe_uid(),
+        "-O" => m.uid() == unsafe { libc::geteuid() },
         _ => false,
     }
-}
-
-fn unsafe_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    unsafe { geteuid() }
 }
 
 const UNARY: &[&str] = &["-e", "-f", "-d", "-s", "-r", "-w", "-x", "-b", "-c", "-p", "-S", "-L", "-h", "-u", "-g", "-k", "-O", "-n", "-z"];
@@ -644,11 +633,7 @@ fn print_lines(v: &[String]) {
 }
 
 fn regex(sh: &Shell, pat: &str, icase: bool) -> R<Regex> {
-    Regex::new(pat, icase).map_err(|e| Ctl::Error(format!("{}: {e}", sh.loc())))
-}
-
-fn find(sh: &Shell, re: &Regex, t: &[char], pos: usize) -> R<Option<Caps>> {
-    re.find_at(t, pos).map_err(|e| Ctl::Error(format!("{}: {e}", sh.loc())))
+    crate::rx::compile(pat, icase).map_err(|e| Ctl::Error(format!("{}: {e}", sh.loc())))
 }
 
 fn parse_fields(spec: &str) -> Result<Vec<(usize, usize)>, String> {
@@ -696,31 +681,20 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
             for s in input(sh, rest.clone(), 2) {
                 let (r, n) = match &re {
                     Some(re) => {
-                        let t: Vec<char> = s.chars().collect();
                         let mut outs = String::new();
-                        let mut pos = 0;
+                        let mut last = 0;
                         let mut n = 0;
-                        while pos <= t.len() {
-                            let Some(caps) = find(sh, re, &t, pos)? else { break };
-                            let (ms, me) = caps[0].unwrap();
-                            outs.extend(&t[pos..ms]);
-                            outs.push_str(&expand_replacement(rep, &t, &caps));
+                        for caps in re.captures_iter(&s) {
+                            let m = caps.get(0).unwrap();
+                            outs.push_str(&s[last..m.start()]);
+                            outs.push_str(&expand_replacement(rep, &caps));
+                            last = m.end();
                             n += 1;
-                            if me == ms {
-                                if ms < t.len() {
-                                    outs.push(t[ms]);
-                                }
-                                pos = ms + 1;
-                            } else {
-                                pos = me;
-                            }
                             if !all {
                                 break;
                             }
                         }
-                        if pos <= t.len() {
-                            outs.extend(&t[pos.min(t.len())..]);
-                        }
+                        outs.push_str(&s[last..]);
                         (outs, n)
                     }
                     None => {
@@ -775,24 +749,19 @@ fn string(sh: &mut Shell, args: &[String]) -> R<i32> {
             if o.has('r') {
                 let re = regex(sh, pat, o.has('i'))?;
                 for s in input(sh, rest.clone(), 1) {
-                    let t: Vec<char> = s.chars().collect();
-                    let mut pos = 0;
                     let mut found = false;
-                    while pos <= t.len() {
-                        let Some(caps) = find(sh, &re, &t, pos)? else { break };
+                    for caps in re.captures_iter(&s) {
                         found = true;
                         if !inv {
                             for (gi, c) in caps.iter().enumerate() {
                                 if gi == 0 && o.has('g') {
                                     continue;
                                 }
-                                if let Some((a, b)) = c {
-                                    res.push(t[*a..*b].iter().collect());
+                                if let Some(m) = c {
+                                    res.push(m.as_str().to_string());
                                 }
                             }
                         }
-                        let (ms, me) = caps[0].unwrap();
-                        pos = if me == ms { me + 1 } else { me };
                         if !o.has('a') {
                             break;
                         }
