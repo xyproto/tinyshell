@@ -174,12 +174,8 @@ impl Shell {
 
     pub fn env(&self) -> Vec<String> {
         let mut m: HashMap<&str, &Var> = HashMap::new();
-        for (k, v) in &self.frames[0].vars {
-            m.insert(k, v);
-        }
-        let top = self.frames.len() - 1;
-        if top > 0 {
-            for (k, v) in &self.frames[top].vars {
+        for frame in &self.frames {
+            for (k, v) in &frame.vars {
                 m.insert(k, v);
             }
         }

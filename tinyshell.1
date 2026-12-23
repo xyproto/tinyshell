@@ -36,6 +36,9 @@ Variables that are not set are errors, so a typo does not silently expand to not
 .IP \(bu 2
 Variables are local to the function that first sets them, and blocks do not make scopes.
 .IP \(bu 2
+Exported variables are in the environment of every command run while they are set, also from functions that are
+called later.
+.IP \(bu 2
 Exported lists join with spaces, so
 .B "CFLAGS += \-O2"
 works, and path lists such as

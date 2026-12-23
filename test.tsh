@@ -209,6 +209,24 @@ same "$fl" '-O2 -Wp,-D_FORTIFY_SOURCE=2' 'flags replace with nothing'
 same "$(sh -c 'echo $fl')" '-O2 -Wp,-D_FORTIFY_SOURCE=2' 'flags keeps export'
 same "$(flags fl2 args)" 'fl2=-O2 -g' 'flags args'
 
+envinner {
+    sh -c 'echo "$tsexp"'
+}
+envouter {
+    local export tsexp = outer
+    envinner
+}
+same "$(envouter)" outer 'exported locals reach commands in called functions'
+envshadow {
+    local tsexp = hidden
+    sh -c 'echo "${tsexp-unset}"'
+}
+envouter2 {
+    local export tsexp = outer
+    envshadow
+}
+same "$(envouter2)" unset 'an unexported local hides an outer export'
+
 if test $failures -gt 0 {
     echo "$failures failures" >&2
     exit 1
