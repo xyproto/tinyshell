@@ -1,6 +1,6 @@
 [package]
 name = "tinyshell"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "A small shell for packaging: lists that never split, errors that stop, blocks for build steps"
